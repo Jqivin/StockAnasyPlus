@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Claude internal
+.claude/
+
+# 一夜持股战法 — 生成数据
+一夜持股战法/output/
+一夜持股战法/cache/
+
+# MoneyPacket — 生成数据 (已有子目录 .gitignore，根目录做兜底)
+MoneyPacket/output/
+
+# Environment
+.env
+.venv/
+venv/
