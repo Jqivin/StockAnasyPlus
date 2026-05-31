@@ -1,0 +1,7 @@
+{
+    "github.copilot.chat.commitMessageGeneration.instructions": [
+        {
+            "text": "请始终使用简体中文生成 git commit message。格式: <type>: <简短描述>。type 可选: feat/fix/refactor/docs/style/chore。"
+        }
+    ]
+}
