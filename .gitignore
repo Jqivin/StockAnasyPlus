@@ -27,3 +27,17 @@ MoneyPacket/output/
 .env
 .venv/
 venv/
+
+# Generated data and local caches
+output/
+cache/
+backtest_results/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+*.tmp
+*.temp
+
+# Local spreadsheet export
+/table.xls

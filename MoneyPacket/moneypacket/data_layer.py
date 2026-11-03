@@ -480,3 +480,79 @@ def tencent_quote_batch(codes: list[str]) -> dict[str, dict]:
             time.sleep(0.2)
 
     return result
+
+
+# ============================================================
+# 市场情绪 — 广度 + 相对强度
+# ============================================================
+
+def compute_market_context(all_klines: dict[str, pd.DataFrame],
+                          date: str) -> dict:
+    """
+    从股票池K线数据中提取当日市场情绪指标。
+
+    Args:
+        all_klines: {code: DataFrame} 预拉取的K线字典
+        date: 目标日期 YYYY-MM-DD
+
+    Returns:
+        {up_ratio, up_count, down_count, total, is_healthy,
+         median_ret_20d, pool_avg_ret_20d}
+        如果有效股票不足50只，is_healthy 默认为 True
+    """
+    import numpy as np
+    import random
+
+    up_count = 0
+    down_count = 0
+    rets_20d = []
+
+    # 大池子时采样500只计算广度，足矣（误差<3%）
+    codes = list(all_klines.keys())
+    if len(codes) > 500:
+        random.seed(hash(date) % 2**31)  # 固定种子保证回测可复现
+        codes = random.sample(codes, 500)
+
+    for code in codes:
+        df = all_klines[code]
+        if "date" not in df.columns:
+            continue
+        date_col = df["date"].astype(str).str[:10]
+        day_mask = date_col == date
+        if not day_mask.any():
+            continue
+
+        idx = day_mask[day_mask].index[0]
+        pos = df.index.get_loc(idx)
+        row = df.iloc[pos]
+
+        close_p = float(row.get("close", 0))
+        open_p = float(row.get("open", 0))
+        if close_p > open_p:
+            up_count += 1
+        elif close_p < open_p:
+            down_count += 1
+
+        # 计算该股票截至该日的20日收益
+        if pos >= 20:
+            close_20d_ago = float(df.iloc[pos - 20]["close"])
+            if close_20d_ago > 0:
+                ret_20d = (close_p - close_20d_ago) / close_20d_ago
+                rets_20d.append(ret_20d)
+
+    total = up_count + down_count
+    up_ratio = up_count / total if total > 0 else 0.5
+
+    median_ret = float(np.median(rets_20d)) if rets_20d else 0.0
+    avg_ret = float(np.mean(rets_20d)) if rets_20d else 0.0
+
+    return {
+        "up_ratio": round(up_ratio, 2),
+        "up_count": up_count,
+        "down_count": down_count,
+        "total": total,
+        "is_healthy": up_ratio >= 0.35 if total >= 50 else True,
+        "median_ret_20d": round(median_ret * 100, 2),
+        "pool_avg_ret_20d": round(avg_ret * 100, 2),
+        "stocks_count": len(rets_20d),
+    }

@@ -18,13 +18,15 @@ from .indicators import add_all_indicators
 
 
 def calculate_score(signal_result: dict,
-                    config: MoneySelectConfig = DEFAULT_CONFIG) -> int:
+                    config: MoneySelectConfig = DEFAULT_CONFIG,
+                    market_context: dict = None) -> int:
     """
     根据检测结果计算综合强度评分 (0-100)。
 
     Args:
         signal_result: detect_signal() 返回的结果字典
         config: 配置
+        market_context: 市场情绪上下文，含 median_ret_20d 等
 
     Returns:
         0-100 的整数评分
@@ -40,32 +42,31 @@ def calculate_score(signal_result: dict,
     types = signal_result.get("types", [])
 
     # ================================================================
-    # 维度一: 趋势强度 (0-25)
+    # 维度一: 趋势强度 (0-15) — 短期交易中趋势最重要是"不逆势"而非"极强"
     # ================================================================
     trend_score = 0.0
 
-    # MA20/MA60 差距分 (0-10): 差距越大趋势越强
+    # MA20/MA60 差距分 (0-6)
     ma20 = float(latest.get("ma20", np.nan))
     ma60 = float(latest.get("ma60", np.nan))
     if not pd.isna(ma20) and not pd.isna(ma60) and ma60 > 0:
         ma_gap_pct = (ma20 - ma60) / ma60 * 100
-        # ma_gap 0%→0.5分, 2%→4分, 5%→8分, 10%+→10分
-        trend_score += min(ma_gap_pct * 1.2, 10)
+        trend_score += min(ma_gap_pct * 1.0, 6)
 
-    # 20日涨幅分 (0-10): 15%→3分, 25%→7分, 35%+→10分
+    # 20日涨幅分 (0-5): 温和上涨最好，暴涨反而有回调风险
     chg_20d = trend.get("chg_20d", 0)
-    if chg_20d > 0:
-        trend_score += min((chg_20d - 10) * 0.35, 10)
+    if 0 < chg_20d <= 30:
+        trend_score += min(chg_20d * 0.17, 5)
 
-    # 短期MA态势加分 (0-5)
+    # 短期MA态势加分 (0-4)
     ma5 = float(latest.get("ma5", np.nan))
     if not pd.isna(ma5) and not pd.isna(ma20):
         if ma5 > ma20:
-            trend_score += 3  # 短期强势
+            trend_score += 2
         if ma5 > ma10_val if not pd.isna(ma10_val := float(latest.get("ma10", np.nan))) else False:
-            trend_score += 2  # MA5>MA10，攻击形态
+            trend_score += 2
 
-    trend_score = min(trend_score, 25)
+    trend_score = min(trend_score, 15)
 
     # ================================================================
     # 维度二: 结构压缩质量 (0-25)
@@ -96,65 +97,87 @@ def calculate_score(signal_result: dict,
     comp_score = min(comp_score, 25)
 
     # ================================================================
-    # 维度三: 资金行为 (0-25)
+    # 维度三: 资金行为 (0-30) — 机构资金是A股唯一可靠的上涨驱动力
     # ================================================================
     fund_score = 0.0
 
-    # 涨跌量比分 (0-10)
+    # 涨跌量比分 (0-12): 量价配合越明显，机构参与度越高
     vol_ratio = fund.get("vol_ratio", 1.0)
     if vol_ratio > 1.0:
-        # 1.2→3分, 1.5→6分, 2.0→8分, 3.0+→10分
-        fund_score += min((vol_ratio - 0.8) * 4, 10)
+        fund_score += min((vol_ratio - 0.8) * 5, 12)
+    elif vol_ratio > 0:
+        fund_score += max((vol_ratio - 1.0) * 3, -3)  # 量价背离扣分
 
-    # OBV斜率分 (0-10)
+    # OBV斜率分 (0-12): 能量潮方向比价格方向更诚实
     obv_slope = fund.get("obv_slope", 0)
     if obv_slope > 0:
-        # 归一化斜率转分数
-        fund_score += min(obv_slope * 500, 10)
+        fund_score += min(obv_slope * 600, 12)
     elif obv_slope < 0:
-        fund_score += max(obv_slope * 500, -3)  # OBV下降适当扣分
+        fund_score += max(obv_slope * 300, -5)
 
-    # OBV高位加分 (0-5)
+    # OBV高位加分 (0-6): OBV创新高说明聪明钱在持续买入
     if fund.get("obv_at_high", False):
-        fund_score += 5
+        fund_score += 6
 
-    fund_score = max(min(fund_score, 25), 0)
+    fund_score = max(min(fund_score, 30), 0)
 
     # ================================================================
-    # 维度四: 触发信号质量 (0-25)
+    # 维度四: 触发信号质量 (0-30) — 入场时机是短线交易的生命线
     # ================================================================
     trigger_score = 0.0
 
+    # 触发日量能扩张加分 (0-8): 量>昨量说明增量资金在行动
+    vol_today = float(latest.get("vol", 0))
+    vol_yesterday = float(df.iloc[-2].get("vol", 0)) if len(df) >= 2 else 0
+    if vol_yesterday > 0:
+        vol_expand_ratio = vol_today / vol_yesterday
+        if vol_expand_ratio > 1.0:
+            trigger_score += min((vol_expand_ratio - 1.0) * 5, 8)
+
     if "回踩反包" in types:
-        trigger_score += 10
-        # 回踩越精准分越高
+        trigger_score += 12
         pullback = signal_result.get("trigger_detail", {}).get("pullback", {})
         if pullback.get("vol_ratio", 1) < 0.5:
-            trigger_score += 2  # 极致缩量
+            trigger_score += 3  # 极致缩量回踩 = 洗盘彻底
         if pullback.get("near_ma20", False) and pullback.get("near_ma10", False):
-            trigger_score += 1  # 同时回踩双均线
+            trigger_score += 2  # 双均线支撑
 
     if "平台突破" in types:
-        trigger_score += 12
-        # 突破幅度加分
+        trigger_score += 10
         breakout = signal_result.get("trigger_detail", {}).get("breakout", {})
         breakout_pct = breakout.get("breakout_pct", 0)
         if breakout_pct > 3:
-            trigger_score += 2  # 有效突破（>3%）
+            trigger_score += 3
 
     if "VCP启动" in types:
-        trigger_score += 15  # VCP 技术含量最高
+        trigger_score += 18  # VCP = 教科书级收敛后启动
         vcp = signal_result.get("trigger_detail", {}).get("vcp", {})
         if vcp.get("vol_ratio", 0) > 2.0:
-            trigger_score += 2  # 放量明显
+            trigger_score += 3
 
-    # 多信号叠加奖励（不封顶但截断到25）
-    trigger_score = min(trigger_score, 25)
+    trigger_score = min(trigger_score, 30)
+
+    # ================================================================
+    # 维度五: 相对强度 (0-10 bonus)
+    # 个股涨幅超越市场均值 → 属于强势行业/题材的概率更高
+    # ================================================================
+    rs_bonus = 0.0
+    if market_context and config.use_relative_strength:
+        chg_20d = trend.get("chg_20d", 0)
+        market_median = market_context.get("median_ret_20d", 0)
+        rs_diff = chg_20d - market_median  # 个股20日涨幅超越市场均值的幅度
+
+        if rs_diff > 3:
+            # 超越3%以上开始给加分，线性增长到上限
+            rs_bonus = min(rs_diff * 0.6, config.rs_bonus_max)
+        elif rs_diff < -5:
+            # 严重跑输市场，轻微扣分
+            rs_bonus = max(rs_diff * 0.2, -5)
 
     # ================================================================
     # 综合评分
     # ================================================================
-    total = trend_score + comp_score + fund_score + trigger_score
+    total = trend_score + comp_score + fund_score + trigger_score + rs_bonus
     # 各维度单独截断后再检查总上限
     total = min(total, 100)
 

@@ -31,66 +31,68 @@ from .indicators import (
 def check_trend(df_raw: pd.DataFrame,
                 config: MoneySelectConfig = DEFAULT_CONFIG) -> tuple[bool, dict]:
     """
-    趋势过滤 — 必须全部通过。
+    趋势过滤 — 四个条件全部通过才算入池。
 
-    条件 A1: MA20 > MA60 或 MA5 > MA20 (取决于 trend_ma_condition 配置)
-    条件 A2: 过去20日涨幅 > 15%
+    条件 A1: MA20 > MA60（中期上升趋势，硬要求）
+    条件 A2: 20日涨幅 > -8%（排除暴跌股，不要求一定大涨）
+    条件 A3: 收盘价距MA20 < 15%（不追高，防买在拉升末端）
+    条件 A4: 收盘价 > MA60（不在长期熊市）
 
-    Args:
-        df_raw: 原始 K 线数据（不含指标列，函数内部会 add_all_indicators）
-        config: 配置
-
-    Returns:
-        (passed: bool, detail: dict)
+    设计理念:
+      - 旧版要求20日>+15%会把已大幅拉升的股票筛进来，与压缩过滤器矛盾
+      - 新版不要求短期大涨，只要求中期趋势向上 + 不追高 + 不在熊市
+      - 真正的好买点是"涨过一波→横盘整理→再次启动"，整理期20日涨幅自然不高
     """
-    # 确保有指标列
     df = add_all_indicators(df_raw)
+    latest = df.iloc[-1]
     detail = {}
 
-    # -- A1: MA 关系 --
-    latest = df.iloc[-1]
     ma5 = latest.get("ma5", np.nan)
     ma20 = latest.get("ma20", np.nan)
     ma60 = latest.get("ma60", np.nan)
+    close_today = float(latest["close"])
 
-    # 检查 NaN（数据不足时跳过）
     if pd.isna(ma20) or pd.isna(ma60):
         return False, {"reason": "MA数据不足"}
 
-    mid_uptrend = ma20 > ma60  # 中期趋势向上
-    short_uptrend = (not pd.isna(ma5)) and ma5 > ma20  # 短期强势
-
-    if config.trend_ma_condition == "and":
-        a1_pass = mid_uptrend and short_uptrend
-        detail["ma_relation"] = f"MA20{'>' if mid_uptrend else '<='}MA60 "
-        detail["ma_relation"] += f"AND MA5{'>' if short_uptrend else '<='}MA20"
-    else:  # "or" — 默认
-        a1_pass = mid_uptrend or short_uptrend
-        detail["ma_relation"] = f"MA20{'>' if mid_uptrend else '<='}MA60 "
-        detail["ma_relation"] += f"OR MA5{'>' if short_uptrend else '<='}MA20"
-
+    # -- A1: 中期趋势 MA20 > MA60 --
+    mid_uptrend = ma20 > ma60
     detail["mid_uptrend"] = mid_uptrend
-    detail["short_uptrend"] = short_uptrend
+    detail["ma20"] = round(ma20, 2)
+    detail["ma60"] = round(ma60, 2)
 
-    # -- A2: 20日涨幅 --
+    # -- A2: 非急跌 20日涨幅 > -8% --
     if len(df) < 21:
         return False, {"reason": "数据不足(需>=21根K线)"}
-
-    close_today = float(latest["close"])
     close_20d_ago = float(df.iloc[-21]["close"])
     chg_20d = (close_today - close_20d_ago) / close_20d_ago
+    detail["chg_20d"] = round(chg_20d * 100, 1)
     a2_pass = chg_20d > config.min_20d_return
 
-    detail["chg_20d"] = round(chg_20d * 100, 1)
-    detail["min_required"] = round(config.min_20d_return * 100, 1)
+    # -- A3: 不追高 收盘距MA20 < 15% --
+    ma20_distance = (close_today - ma20) / ma20
+    detail["ma20_distance"] = round(ma20_distance * 100, 1)
+    a3_pass = ma20_distance < config.max_ma20_distance
 
-    passed = a1_pass and a2_pass
+    # -- A4: 长期向上 股价 > MA60 --
+    above_ma60 = close_today > ma60
+    detail["above_ma60"] = above_ma60
+
+    # 短期强势仅用于评分，不作为硬过滤
+    short_uptrend = (not pd.isna(ma5)) and ma5 > ma20
+    detail["short_uptrend"] = short_uptrend
+
+    passed = mid_uptrend and a2_pass and a3_pass and above_ma60
     if not passed:
         reasons = []
-        if not a1_pass:
-            reasons.append("MA关系不满足")
+        if not mid_uptrend:
+            reasons.append(f"中期无趋势(MA20<={ma20:.1f} MA60<={ma60:.1f})")
         if not a2_pass:
-            reasons.append(f"20日涨幅{detail['chg_20d']}%<{detail['min_required']}%")
+            reasons.append(f"20日急跌({detail['chg_20d']}%<{config.min_20d_return*100:.0f}%)")
+        if not a3_pass:
+            reasons.append(f"乖离过大({detail['ma20_distance']}%>{config.max_ma20_distance*100:.0f}%)")
+        if not above_ma60:
+            reasons.append("股价低于MA60(长期熊市)")
         detail["reason"] = "; ".join(reasons)
 
     return passed, detail
@@ -309,6 +311,18 @@ def match_triggers(df_raw: pd.DataFrame,
     vol_ma20_t = float(today.get("vol_ma20", np.nan))
     amplitude_t = float(today.get("amplitude", np.nan))
     high_y = float(yesterday["high"])
+    vol_y = float(yesterday.get("vol", 0)) if yesterday is not None else 0
+
+    # ---- 触发日质量预检 (所有信号类型通用) ----
+    # 1. 收盘在日线上半部: 买家掌控收盘，不是冲高回落
+    strong_close = close_t > (high_t + low_t) / 2
+    # 2. 成交量扩张: 今日量 > 昨日量 (增量资金进场，不是缩量随机波动)
+    vol_expanding = vol_t > vol_y
+
+    if not strong_close:
+        return [], {"reason": f"收盘偏弱(close在日线下半部)"}
+    if not vol_expanding:
+        return [], {"reason": f"量能未扩张(今日量{vol_t:.0f}<昨日量{vol_y:.0f})"}
 
     is_bullish = close_t > open_t
     is_shrink = not pd.isna(vol_ma20_t) and vol_ma20_t > 0 and vol_t < vol_ma20_t
@@ -323,6 +337,7 @@ def match_triggers(df_raw: pd.DataFrame,
     near_ma20 = (not pd.isna(ma20_t) and ma20_t > 0
                  and abs(low_t - ma20_t) / ma20_t <= config.pullback_ma_distance)
     is_pullback = near_ma10 or near_ma20
+
     is_engulfing = close_t > high_y  # 今日收盘高于昨日最高价
 
     if is_bullish and is_pullback and is_shrink and is_engulfing:
@@ -336,8 +351,8 @@ def match_triggers(df_raw: pd.DataFrame,
             "vol_ratio": round(float(today.get("vol_ratio", 0)), 2),
         }
 
-    # ---- 类型2: 平台突破 ----
-    if len(df) >= config.breakout_lookback + 1:
+    # ---- 类型2: 平台突破 (可配置开关) ----
+    if config.enable_platform_breakout and len(df) >= config.breakout_lookback + 1:
         # 过去10日(不含今天)的最高价
         lookback_high = float(df.iloc[-(config.breakout_lookback + 1):-1]["high"].max())
         yesterday_close = float(yesterday["close"])

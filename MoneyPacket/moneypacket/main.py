@@ -35,6 +35,7 @@ from moneypacket.data_layer import (
     fetch_klines_batch,
     tencent_quote_batch,
     normalize_code,
+    compute_market_context,
 )
 from moneypacket.engine import detect_signal
 from moneypacket.scorer import calculate_score, get_grade
@@ -43,6 +44,20 @@ from moneypacket.backtest import (
     run_backtest, print_backtest_summary, export_backtest_csv,
     export_backtest_report,
 )
+from moneypacket.database import TradeDB
+from moneypacket.sell import simulate_sell
+
+
+def _find_next_trade_date(all_klines: dict, signal_date: str) -> str:
+    """在K线数据中找到 signal_date 之后的第一个交易日"""
+    for df in all_klines.values():
+        if "date" not in df.columns:
+            continue
+        dates = df["date"].astype(str).str[:10]
+        future = dates[dates > signal_date]
+        if len(future) > 0:
+            return future.iloc[0]
+    return ""
 
 
 def cmd_scan(args):
@@ -65,7 +80,7 @@ def cmd_scan(args):
     print("=" * 60)
 
     # Step 1: 构建股票池
-    print("\n[1/4] 构建股票池...")
+    print("\n[1/5] 构建股票池...")
     custom_list = args.custom.split(",") if args.custom else None
     stock_codes = build_stock_pool(config.stock_pool, custom_list)
 
@@ -73,24 +88,68 @@ def cmd_scan(args):
         print("[ERROR] 股票池为空，请检查网络或配置")
         return
 
+    # 打开数据库
+    db_path = args.db or config.position_db_path
+    os.makedirs(os.path.dirname(db_path) if os.path.dirname(db_path) else ".", exist_ok=True)
+    db = TradeDB(db_path)
+
     # Step 2: 批量拉取K线数据
-    # 如果是历史日期扫描，需要拉取更多数据以确保覆盖
     from datetime import date as date_type
     today_str = date_type.today().strftime("%Y-%m-%d")
     is_historical = (scan_date != today_str)
     fetch_offset = 250 if is_historical else 120
 
-    print(f"\n[2/4] 批量拉取K线数据 ({len(stock_codes)} 只)...")
+    print(f"\n[2/5] 批量拉取K线数据 ({len(stock_codes)} 只)...")
     all_klines = fetch_klines_batch(stock_codes, offset=fetch_offset, sleep_ms=30)
     print(f"  成功获取 {len(all_klines)} 只股票的K线数据")
 
-    # Step 3: 逐只检测信号
-    # 对于历史扫描，需要截断数据到 scan_date（防未来函数的关键）
-    print(f"\n[3/4] 执行口袋支点信号检测...")
+    # Step 2.5: 市场情绪预判
+    market_ctx = {}
+    skip_market = getattr(args, "no_market_filter", False)
+    if config.use_market_filter or config.use_relative_strength:
+        market_ctx = compute_market_context(all_klines, scan_date)
+        print(f"  市场广度: {market_ctx['up_ratio']*100:.0f}%上涨 "
+              f"({market_ctx['up_count']}涨/{market_ctx['down_count']}跌) "
+              f"| 池均20日收益: {market_ctx['pool_avg_ret_20d']}%")
+        if not skip_market and config.use_market_filter and not market_ctx.get("is_healthy", True):
+            print(f"  ⚠ 市场弱势（上涨占比{market_ctx['up_ratio']*100:.0f}%<"
+                  f"{config.market_min_up_ratio*100:.0f}%），跳过选股")
+            print(f"  提示: 使用 --no-market-filter 可跳过市场过滤")
+            db.close()
+            return []
+
+    # Step 3: 检查已有持仓是否需要卖出
+    print(f"\n[3/5] 检查持仓状态...")
+    open_positions = db.get_open_positions()
+    sold_list = []
+    held_codes = set()
+    if open_positions:
+        print(f"  当前持仓: {len(open_positions)} 只")
+        for pos in open_positions:
+            code = pos["code"]
+            held_codes.add(code)
+            held_codes.add(normalize_code(code))
+            if code in all_klines:
+                full_df = all_klines[code]
+                sell_result = simulate_sell(full_df, pos["signal_date"], pos["buy_price"], config)
+                if sell_result:
+                    pos["sell_result"] = sell_result
+                    pos["_sold"] = True
+                    sold_list.append(pos)
+                    db.mark_sold(pos["id"], sell_result)
+                else:
+                    pos["_sold"] = False
+            else:
+                pos["_sold"] = False
+        if sold_list:
+            print(f"  触发卖出: {len(sold_list)} 只")
+    else:
+        print(f"  暂无持仓记录")
+
+    # Step 4: 逐只检测信号
+    print(f"\n[4/5] 执行口袋支点信号检测...")
     signals = []
     for i, (code, df) in enumerate(all_klines.items()):
-        # 过滤到扫描日期（仅保留 <= scan_date 的数据）
-        # date 列格式如 "2026-05-07 15:00"，需要只比较日期前缀
         if "date" in df.columns:
             date_col = df["date"].astype(str).str[:10]
             df = df[date_col <= scan_date].copy()
@@ -100,7 +159,7 @@ def cmd_scan(args):
         result = detect_signal(df, config)
         if result is None:
             continue
-        score = calculate_score(result, config)
+        score = calculate_score(result, config, market_ctx)
         if score < config.min_score:
             continue
         result["code"] = code
@@ -109,15 +168,14 @@ def cmd_scan(args):
         result["description"] = generate_description(result)
         result["chg_20d"] = result.get("trend", {}).get("chg_20d", 0)
         result["vol_ratio"] = result.get("fund", {}).get("vol_ratio", 0)
-        # 清理内部数据，不输出
         result.pop("_df", None)
         signals.append(result)
 
         if (i + 1) % 200 == 0:
             print(f"  检测进度: {i + 1}/{len(all_klines)} | 已发现信号: {len(signals)}")
 
-    # Step 4: 获取股票名称 + 按评分排序
-    print(f"\n[4/4] 获取股票名称并排序...")
+    # Step 5: 获取股票名称 + 保存持仓 + 输出
+    print(f"\n[5/5] 获取股票名称并更新持仓...")
     if signals:
         signal_codes = [s["code"] for s in signals]
         quotes = tencent_quote_batch(signal_codes)
@@ -128,9 +186,67 @@ def cmd_scan(args):
 
     signals.sort(key=lambda s: s["score"], reverse=True)
 
+    # 保存新信号到持仓表（跳过已持仓的股票）
+    buy_date = _find_next_trade_date(all_klines, scan_date)
+    new_positions = 0
+    for s in signals:
+        code = s["code"]
+        if normalize_code(code) in held_codes or code in held_codes:
+            continue
+        db.open_position({
+            "code": code,
+            "name": s.get("name", ""),
+            "signal_date": scan_date,
+            "signal_types": s.get("signal_types", ""),
+            "score": s["score"],
+            "grade": s.get("grade", ""),
+            "buy_date": buy_date or scan_date,
+            "buy_price": s.get("close", 0),
+        })
+        held_codes.add(code)
+        held_codes.add(normalize_code(code))
+        new_positions += 1
+
     # 输出
     output_results(signals, scan_date, len(all_klines), config)
 
+    # 持仓状态汇总
+    print()
+    print("-" * 60)
+    print(f"  持仓状态汇总")
+    print(f"    本次新开仓: {new_positions} 只")
+    pos_summary = db.get_position_summary()
+    print(f"    历史总交易: {pos_summary.get('total', 0)} 笔")
+    print(f"    当前持仓: {pos_summary.get('held', 0)} 只")
+    print(f"    已平仓: {pos_summary.get('closed', 0)} 笔")
+    if pos_summary.get('closed', 0) > 0:
+        print(f"    平仓均收益: {pos_summary.get('avg_return', 0)}%")
+        print(f"    平仓胜率: {pos_summary.get('win_rate', 0)}%")
+
+    # 显示当前持仓明细
+    open_positions = db.get_open_positions()
+    if open_positions:
+        print(f"\n  >>> 当前持仓明细:")
+        for pos in open_positions:
+            print(f"    {pos['code']} {pos['name']:<8s} "
+                  f"信号日:{pos['signal_date']} "
+                  f"买入日:{pos['buy_date']} "
+                  f"买入价:{pos['buy_price']:.2f} "
+                  f"评分:{pos['score']} "
+                  f"等级:{pos['grade']}")
+
+    # 显示本次卖出的
+    if sold_list:
+        print(f"\n  >>> 本次触发卖出:")
+        for pos in sold_list:
+            sr = pos.get("sell_result", {})
+            print(f"    {pos['code']} {pos['name']:<8s} "
+                  f"买入日:{pos['buy_date']} "
+                  f"卖出日:{sr.get('sell_date','?'):<10s} "
+                  f"收益:{sr.get('return_pct',0):+.2f}% "
+                  f"原因:{sr.get('sell_reason','')}")
+
+    db.close()
     return signals
 
 
@@ -169,6 +285,7 @@ def cmd_backtest(args):
         end_date=end_date,
         hold_days=hold_days,
         config=config,
+        no_market_filter=getattr(args, "no_market_filter", False),
     )
 
     # 获取股票名称（用于输出展示）
@@ -232,6 +349,10 @@ def main():
     scan_parser.add_argument("--output", type=str, default=None,
                              choices=["console", "csv", "both"],
                              help="输出方式 (默认: both)")
+    scan_parser.add_argument("--db", type=str, default=None,
+                             help="数据库路径 (默认: output/positions.db)")
+    scan_parser.add_argument("--no-market-filter", action="store_true", default=False,
+                             help="跳过市场情绪过滤")
     scan_parser.set_defaults(func=cmd_scan)
 
     # ---- backtest 子命令 ----
@@ -249,6 +370,8 @@ def main():
                            help="持有天数, 逗号分隔 (默认: 5,10,20)")
     bt_parser.add_argument("--min-score", type=int, default=40,
                            help="最低分数阈值 (默认: 40)")
+    bt_parser.add_argument("--no-market-filter", action="store_true", default=False,
+                           help="跳过市场情绪过滤")
     bt_parser.set_defaults(func=cmd_backtest)
 
     args = parser.parse_args()
